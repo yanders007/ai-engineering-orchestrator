@@ -1,19 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Background, Controls, ReactFlow, type Edge, type Node } from "@xyflow/react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { COLORS, type Task } from "./types";
 
-type Status = "pending" | "in_progress" | "blocked" | "awaiting_validation" | "completed";
-interface Task {
-  id: number; project_id: number; title: string; description: string;
-  status: Status; agent_id: string | null; result: string | null;
-  depends_on: number[]; ready: boolean;
+// React Flow is the bulk of the bundle: split it (and its CSS) into a
+// lazy chunk so the app shell paints before the graph code loads.
+const Graph = lazy(() => import("./Graph"));
+
+interface Stats {
+  total: number; pending: number; in_progress: number; blocked: number;
+  awaiting_validation: number; completed: number; ready: number;
+  depth: number; critical_path: number; blocked_tasks: number[];
 }
-
-// Validated status colors: green completed, orange in progress,
-// red blocked, grey pending. Awaiting validation = amber outline.
-const COLORS: Record<Status, string> = {
-  completed: "#22c55e", in_progress: "#f97316", blocked: "#ef4444",
-  pending: "#6b7280", awaiting_validation: "#eab308",
-};
 
 // Desktop (Tauri) talks straight to the local sidecar backend;
 // browser dev uses the Vite /api proxy. This is not a hosted website.
@@ -36,11 +32,13 @@ export default function App() {
   const [selected, setSelected] = useState<Task | null>(null);
   const [goal, setGoal] = useState("Build a REST API with tests");
   const [error, setError] = useState("");
+  const [stats, setStats] = useState<Stats | null>(null);
 
   const refresh = useCallback(async (pid: number) => {
     const t = await api<Task[]>(`/projects/${pid}/tasks`);
     setTasks(t);
     setSelected((s) => t.find((x) => x.id === s?.id) ?? null);
+    setStats(await api<Stats>(`/projects/${pid}/stats`).catch(() => null));
   }, []);
 
   const start = async () => {
@@ -57,44 +55,27 @@ export default function App() {
     } catch (e) { setError(String(e)); }
   };
 
-  useEffect(() => { /* graph loads after creating a project */ }, []);
+  // Live updates: server broadcasts task-state changes on /ws.
+  useEffect(() => {
+    if (!projectId) return;
+    const url = API_BASE.startsWith("http")
+      ? `${API_BASE.replace(/^http/, "ws")}/ws`
+      : `ws://${window.location.hostname}:8000/ws`;
+    const ws = new WebSocket(url);
+    ws.onmessage = () => { refresh(projectId).catch(() => {}); };
+    return () => ws.close();
+  }, [projectId, refresh]);
 
-  const { nodes, edges } = useMemo(() => {
-    const depth = new Map<number, number>();
-    const byId = new Map(tasks.map((t) => [t.id, t]));
-    const calc = (t: Task): number => {
-      if (depth.has(t.id)) return depth.get(t.id)!;
-      const d = t.depends_on.length
-        ? Math.max(...t.depends_on.map((id) => calc(byId.get(id)!))) + 1 : 0;
-      depth.set(t.id, d); return d;
-    };
-    const perDepth = new Map<number, number>();
-    const nodes: Node[] = tasks.map((t) => {
-      const d = calc(t);
-      const i = perDepth.get(d) ?? 0; perDepth.set(d, i + 1);
-      return {
-        id: String(t.id),
-        position: { x: d * 260, y: i * 130 },
-        data: { label: `${t.title}\n[${t.status}${t.ready ? " · ready" : ""}]` },
-        style: {
-          background: "#111827", color: "#f9fafb", whiteSpace: "pre-line",
-          border: `2px solid ${COLORS[t.status]}`, borderRadius: 10, width: 220,
-        },
-      };
-    });
-    const edges: Edge[] = tasks.flatMap((t) =>
-      t.depends_on.map((d) => ({ id: `${d}-${t.id}`, source: String(d), target: String(t.id) })));
-    return { nodes, edges };
-  }, [tasks]);
-
-  const act = async (path: string, body?: unknown) => {
+  const act = useCallback(async (path: string, body?: unknown) => {
     if (!projectId) return;
     try {
       setError("");
       await api(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
       await refresh(projectId);
     } catch (e) { setError(String(e)); }
-  };
+  }, [projectId, refresh]);
+
+  const onSelect = useCallback((t: Task | null) => setSelected(t), []);
 
   return (
     <div className="layout">
@@ -102,14 +83,23 @@ export default function App() {
         <h1>AI Engineering Orchestrator</h1>
         <input value={goal} onChange={(e) => setGoal(e.target.value)} size={40} />
         <button onClick={start}>Create project &amp; decompose</button>
+        <button disabled={!projectId}
+          onClick={() => projectId && act(`/projects/${projectId}/run-ready`)}>
+          Run all ready tasks</button>
+        {stats && (
+          <span className="stats">
+            {stats.completed}/{stats.total} completed · {stats.ready} ready ·{" "}
+            {stats.awaiting_validation} awaiting validation · {stats.blocked} blocked ·{" "}
+            depth {stats.depth} · critical path {stats.critical_path}
+          </span>
+        )}
         {error && <span className="error">{error}</span>}
       </header>
       <main>
         <section className="graph">
-          <ReactFlow nodes={nodes} edges={edges} fitView
-            onNodeClick={(_, n) => setSelected(tasks.find((t) => t.id === Number(n.id)) ?? null)}>
-            <Background /><Controls />
-          </ReactFlow>
+          <Suspense fallback={<p>Loading graph…</p>}>
+            <Graph tasks={tasks} onSelect={onSelect} />
+          </Suspense>
         </section>
         <aside>
           {selected ? (
