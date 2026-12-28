@@ -1,0 +1,11 @@
+{
+  "name": "ai-engineering-orchestrator",
+  "version": "0.1.0",
+  "description": "AI Engineering Orchestrator — multi-agent task graph, human validation. Rust binary, installed via npx like OpenCode.",
+  "bin": { "orchestrator": "bin/orchestrator.js" },
+  "scripts": { "postinstall": "node scripts/postinstall.js" },
+  "files": ["bin", "scripts"],
+  "license": "MIT",
+  "repository": "github:yanders007/ai-engineering-orchestrator",
+  "engines": { "node": ">=18" }
+}
