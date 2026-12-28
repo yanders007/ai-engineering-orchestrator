@@ -15,8 +15,15 @@ const COLORS: Record<Status, string> = {
   pending: "#6b7280", awaiting_validation: "#eab308",
 };
 
+// Desktop (Tauri) talks straight to the local sidecar backend;
+// browser dev uses the Vite /api proxy. This is not a hosted website.
+const API_BASE =
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+    ? "http://127.0.0.1:8000"
+    : "/api";
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(`/api${path}`, {
+  const r = await fetch(`${API_BASE}${path}`, {
     headers: { "Content-Type": "application/json" }, ...init,
   });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail ?? r.statusText);
