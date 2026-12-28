@@ -51,6 +51,9 @@ orchestrator --help
 orchestrator decompose "Build a REST API with tests"
 orchestrator tasks 1
 orchestrator run 1
+orchestrator run-ready 1           # all ready tasks, concurrently
+orchestrator stats 1               # counts, depth, critical path, blocked
+orchestrator git-branch 1 --repo . # branch orchestrator/task-1 (+ --worktree <path>)
 orchestrator validate 1            # human gate: only this turns a task green
 orchestrator serve                 # local API sidecar on 127.0.0.1:8000
 ```
@@ -58,7 +61,11 @@ orchestrator serve                 # local API sidecar on 127.0.0.1:8000
 ## Develop
 
 ```bash
-cargo test --workspace             # core: graph, readiness, validation gate
+cargo test --workspace             # 11 core tests: graph, readiness, gate, DB
+
+# Performance: fat-LTO/strip/panic=abort release profile, WAL SQLite
+# with indexes + cached statements, 2-query task listing (no N+1),
+# lazy React Flow chunk (shell ~148 kB, graph ~203 kB incl. CSS).
 cargo clippy --workspace --all-targets
 cd frontend && npm install && npm run desktop:dev   # Tauri window + Rust sidecar
 ```
@@ -69,15 +76,26 @@ CLI for Linux/Windows/macOS and the Tauri bundles on `v*` tags.
 
 ## How it works
 
-1. Create a project with a goal → decomposition stub creates 6 tasks
-   with dependencies (LLM planner is roadmap v1).
+1. Create a project with a goal → LLM planner decomposes it when
+   `AGENT_API_*` is set (JSON tasks + dependencies, validated, cycle
+   check), honest 6-task template fallback otherwise.
 2. A task is *ready* only when its prerequisites are `completed`.
+   `run-ready` / `POST /projects/{id}/run-ready` executes all ready
+   tasks concurrently; state changes broadcast on WebSocket `/ws`
+   and the desktop graph refreshes live.
 3. Run a ready task: the assigned agent (mock by default; API agent via
-   `--agent api` once `AGENT_API_*` env vars are set) executes it.
+   `--agent api` once `AGENT_API_*` env vars are set; external CLI
+   agent via `--agent cli` once `AGENT_CLI_CMD` is set, prompt on
+   stdin, timeout `AGENT_CLI_TIMEOUT_SECS`) executes it.
 4. Agent success → `awaiting_validation`. Only human validation moves
    it to `completed` (green). Rejection returns it to pending.
 5. Colors: green completed · orange in progress · red blocked ·
    grey pending.
+
+Project intelligence: `GET /projects/{id}/stats` (counts by status,
+ready, depth, critical path, blocked tasks), shown in the desktop
+stats bar. Git isolation: `orchestrator git-branch <task>` creates
+branch `orchestrator/task-<id>`, optionally as a linked worktree.
 
 Agent adapters implement one Rust trait
 (`crates/orchestrator-core/src/lib.rs`, `AgentAdapter`) so providers

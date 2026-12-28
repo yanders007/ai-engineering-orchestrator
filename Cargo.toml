@@ -15,13 +15,22 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
-axum = "0.8"
-tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+# Only what the server/CLI use: runtime, macros (#[tokio::main]/select!), TCP, broadcast.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }
 tower-http = { version = "0.6", features = ["cors"] }
 clap = { version = "4", features = ["derive"] }
 ureq = { version = "2", features = ["json"] }
 
+# Optimized release binary (CLI + sidecar, ~4 MB before this pass):
+# fat LTO + single codegen unit for speed/size, symbols stripped,
+# panic=abort drops unwinding tables. `cargo test` uses the dev
+# profile, so tests keep unwinding; agents must return blocked
+# results instead of panicking (adapter contract).
 [profile.release]
-lto = true
+opt-level = 3
+lto = "fat"
 codegen-units = 1
-strip = true
+strip = "symbols"
+panic = "abort"
+incremental = false
