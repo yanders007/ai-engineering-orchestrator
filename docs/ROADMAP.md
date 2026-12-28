@@ -24,21 +24,25 @@ work (graph, dependencies, human validation), not aggregating models.
 - [x] React Flow graph UI, validated colors
 - Legacy Python `backend/` + `cli/` deprecated, reference only
 
-## v1 — prove the loop with a real agent
-1. Publish first release (`v0.1.0` tag) so npx/curl installers work;
-   publish npm package.
-2. Configure the API agent against a real provider; run one real
-   project end to end (decompose → parallel ready tasks → validate).
-3. LLM planner replacing the decomposition template.
-4. Parallel execution of ready tasks (tokio runner + WebSocket).
-5. Git isolation per task: branch/worktree, diff view before validation.
+## v1 — complete loop (implemented, pending CI compile + release)
+- [x] LLM planner: OpenAI-compatible decomposition when `AGENT_API_*`
+      set, JSON parse/validate/cycle-check, template fallback
+- [x] Parallel execution: `run-ready` CLI + `POST /projects/{id}/run-ready`,
+      ready tasks concurrent, WebSocket `/ws` broadcast, live graph
+- [x] Git isolation per task: branch `orchestrator/task-<id>`,
+      optional worktree, diff stat (`git-branch` CLI)
+- [x] Second adapter: CLI agent (`AGENT_CLI_CMD`, stdin prompt, timeout)
+- [x] Project intelligence: `GET /projects/{id}/stats`, desktop stats bar
+- [ ] Publish release + npm package so npx/curl installers work
+- [ ] Configure the API agent against a real provider; run one real
+      project end to end (decompose → parallel ready tasks → validate)
+- [ ] Diff view in desktop before validation
 
 ## v2 — depth
-6. Second real adapter (CLI agent) to prove provider independence.
+6. MCP adapter; load per agent in stats.
 7. PostgreSQL + migrations when multi-user matters; auth + permissions.
-8. Project intelligence: critical path, load per agent, blocked count.
-9. Secrets management, execution limits/quotas, audit log.
-10. Code signing + Tauri auto-update.
+8. Secrets management, execution limits/quotas, audit log.
+9. Code signing + Tauri auto-update.
 
 ## Explicitly not now
 Hosted website, marketplace, many providers at once, complexity
