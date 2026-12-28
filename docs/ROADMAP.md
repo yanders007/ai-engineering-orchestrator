@@ -24,7 +24,7 @@ work (graph, dependencies, human validation), not aggregating models.
 - [x] React Flow graph UI, validated colors
 - Legacy Python `backend/` + `cli/` deprecated, reference only
 
-## v1 — complete loop (implemented, pending CI compile + release)
+## v1 — complete loop (implemented; CI green, CLI binaries released)
 - [x] LLM planner: OpenAI-compatible decomposition when `AGENT_API_*`
       set, JSON parse/validate/cycle-check, template fallback
 - [x] Parallel execution: `run-ready` CLI + `POST /projects/{id}/run-ready`,
@@ -33,16 +33,29 @@ work (graph, dependencies, human validation), not aggregating models.
       optional worktree, diff stat (`git-branch` CLI)
 - [x] Second adapter: CLI agent (`AGENT_CLI_CMD`, stdin prompt, timeout)
 - [x] Project intelligence: `GET /projects/{id}/stats`, desktop stats bar
-- [ ] Publish release + npm package so npx/curl installers work
+- [x] Diff view in desktop before validation
+      (`GET /tasks/{id}/diff?repo=`, stat + capped patch, diff panel)
+- [ ] Publish npm package so `npx` installer works
+      (needs the owner's npm account)
 - [ ] Configure the API agent against a real provider; run one real
-      project end to end (decompose → parallel ready tasks → validate)
-- [ ] Diff view in desktop before validation
+      project end to end (needs the owner's API key)
 
-## v2 — depth
-6. MCP adapter; load per agent in stats.
-7. PostgreSQL + migrations when multi-user matters; auth + permissions.
-8. Secrets management, execution limits/quotas, audit log.
-9. Code signing + Tauri auto-update.
+## v2 — depth (implemented)
+- [x] Project list / reopen existing, onboarding empty state
+- [x] Delete project/task, edit task, manual add task + dependency
+      (cycle-checked), retry blocked, agent selection per task
+- [x] Search/filter tasks (UI + `?q=&status=`), keyboard shortcuts
+- [x] Activity log table + desktop feed (audit trail, no secrets)
+- [x] Settings page: `AGENT_API_*` / CLI / MCP / Docker stored in DB,
+      secrets masked, env overrides
+- [x] MCP adapter (stdio JSON-RPC initialize + tools/list probe,
+      honest blocked until tools/call mapping), IDE connector docs
+      (docs/IDE.md)
+- [x] Docker execution environment for the CLI agent
+      (`AGENT_DOCKER_IMAGE`)
+- [x] Export/import project JSON (desktop + CLI)
+- [ ] PostgreSQL + migrations when multi-user matters; auth + permissions
+- [ ] Code signing + Tauri auto-update; MCP tools/call execution
 
 ## Explicitly not now
 Hosted website, marketplace, many providers at once, complexity
