@@ -45,8 +45,10 @@ export default function Graph({
     const calc = (t: Task): number => {
       const cached = depth.get(t.id);
       if (cached !== undefined) return cached;
-      const d = t.depends_on.length
-        ? Math.max(...t.depends_on.map((id) => calc(byId.get(id)!))) + 1 : 0;
+      // Filtered views may hide prerequisites: ignore missing deps.
+      const deps = t.depends_on.filter((id) => byId.has(id));
+      const d = deps.length
+        ? Math.max(...deps.map((id) => calc(byId.get(id)!))) + 1 : 0;
       depth.set(t.id, d); return d;
     };
     const perDepth = new Map<number, number>();
@@ -64,7 +66,8 @@ export default function Graph({
       };
     });
     const edges: Edge[] = tasks.flatMap((t) =>
-      t.depends_on.map((d) => ({ id: `${d}-${t.id}`, source: String(d), target: String(t.id) })));
+      t.depends_on.filter((d) => byId.has(d))
+        .map((d) => ({ id: `${d}-${t.id}`, source: String(d), target: String(t.id) })));
     return { nodes, edges };
   }, [tasks]);
 

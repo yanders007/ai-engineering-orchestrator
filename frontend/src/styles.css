@@ -11,3 +11,12 @@ input { background: #111827; color: #f9fafb; border: 1px solid #374151; border-r
 pre { white-space: pre-wrap; background: #111827; padding: 10px; border-radius: 8px; }
 .error { color: #f87171; }
 .stats { color: #9ca3af; font-size: 13px; }
+select, textarea { background: #111827; color: #f9fafb; border: 1px solid #374151; border-radius: 8px; padding: 8px; }
+.onboarding { padding: 40px; max-width: 560px; line-height: 1.6; }
+.setting { display: block; margin: 8px 0; font-size: 13px; color: #9ca3af; }
+.setting input, .setting textarea, .setting select { display: block; width: 100%; margin-top: 4px; box-sizing: border-box; }
+.activity { font-size: 13px; border-bottom: 1px solid #1f2937; padding-bottom: 6px; }
+.diff { max-height: 320px; overflow: auto; font-size: 11px; }
+.danger { border-color: #7f1d1d; color: #fca5a5; }
+.import { cursor: pointer; background: #1f2937; border: 1px solid #374151; border-radius: 8px; padding: 8px 12px; }
+kbd { background: #1f2937; border: 1px solid #374151; border-radius: 4px; padding: 1px 5px; }
