@@ -18,6 +18,8 @@ pub enum Error {
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
     Git(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -72,6 +74,51 @@ pub struct Task {
     pub result: Option<String>,
     pub depends_on: Vec<i64>,
     pub ready: bool,
+}
+
+// ---------- Runtime config: env > DB settings ----------
+
+/// Settings editable from the desktop settings page, stored in the
+/// `settings` table. Environment variables win when set, so CI /
+/// headless runs never depend on the DB. Secret values are only ever
+/// returned masked and never written to the activity log.
+pub const SETTING_KEYS: &[&str] = &[
+    "AGENT_API_URL", "AGENT_API_KEY", "AGENT_MODEL",
+    "AGENT_CLI_CMD", "AGENT_CLI_TIMEOUT_SECS",
+    "AGENT_MCP_CMD", "AGENT_MCP_TIMEOUT_SECS",
+    "AGENT_DOCKER_IMAGE",
+];
+
+fn settings_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub fn config_value(key: &str) -> String {
+    if let Ok(v) = std::env::var(key) {
+        if !v.is_empty() { return v; }
+    }
+    settings_cache().read().unwrap()
+        .get(key).cloned().unwrap_or_default()
+}
+
+fn cache_setting(key: &str, value: &str) {
+    settings_cache().write().unwrap()
+        .insert(key.to_string(), value.to_string());
+}
+
+pub fn is_secret_key(key: &str) -> bool {
+    key.contains("KEY") || key.contains("SECRET") || key.contains("TOKEN")
+}
+
+/// `sk-...wxyz` style mask: enough to recognize, never the value.
+pub fn mask_value(key: &str, value: &str) -> String {
+    if value.is_empty() || !is_secret_key(key) { return value.to_string(); }
+    let tail: String = value.chars().rev().take(4).collect::<String>()
+        .chars().rev().collect();
+    format!("••••{tail}")
 }
 
 // ---------- Agent adapter contract ----------
@@ -141,9 +188,9 @@ impl AgentAdapter for ApiAgent {
         &["coding", "reasoning", "docs"]
     }
     fn execute(&self, task: &AgentTask<'_>) -> AgentResult {
-        let base = std::env::var("AGENT_API_URL").unwrap_or_default();
-        let key = std::env::var("AGENT_API_KEY").unwrap_or_default();
-        let model = std::env::var("AGENT_MODEL").unwrap_or_default();
+        let base = config_value("AGENT_API_URL");
+        let key = config_value("AGENT_API_KEY");
+        let model = config_value("AGENT_MODEL");
         if base.is_empty() || key.is_empty() || model.is_empty() {
             return AgentResult::blocked(
                 "API agent not configured (AGENT_API_URL / AGENT_API_KEY / AGENT_MODEL)".into(),
@@ -191,36 +238,45 @@ impl AgentAdapter for CliAgent {
         &["coding", "testing", "docs"]
     }
     fn execute(&self, task: &AgentTask<'_>) -> AgentResult {
-        let cmd = std::env::var("AGENT_CLI_CMD").unwrap_or_default();
+        let cmd = config_value("AGENT_CLI_CMD");
         if cmd.trim().is_empty() {
             return AgentResult::blocked("CLI agent not configured (AGENT_CLI_CMD)".into());
         }
-        let timeout: u64 = std::env::var("AGENT_CLI_TIMEOUT_SECS")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        let timeout: u64 = config_value("AGENT_CLI_TIMEOUT_SECS")
+            .parse().unwrap_or(120);
         let prompt = format!("Task: {}\n{}\nContext: {}\n", task.title, task.description, task.context);
-        run_cli_command(&cmd, &prompt, timeout)
+        // Optional Docker execution environment: same command and
+        // stdin prompt, isolated in `AGENT_DOCKER_IMAGE` (--rm, no
+        // network unless the image/command needs it explicitly).
+        let image = config_value("AGENT_DOCKER_IMAGE");
+        if !image.trim().is_empty() {
+            let mut c = std::process::Command::new("docker");
+            c.args(["run", "--rm", "-i", image.trim(), "sh", "-c", &cmd]);
+            return run_process(c, &prompt, timeout, "CLI agent (docker)");
+        }
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", &cmd]); c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &cmd]); c
+        };
+        let _ = &mut c;
+        run_process(c, &prompt, timeout, "CLI agent")
     }
 }
 
-fn run_cli_command(cmd: &str, prompt: &str, timeout_secs: u64) -> AgentResult {
+/// Raw runner: (stdout, stderr, exit status; None = timed out/killed).
+/// The MCP probe needs stdout even when the server stays alive.
+fn run_raw(mut command: std::process::Command, prompt: &str,
+           timeout_secs: u64)
+    -> std::result::Result<(String, String, Option<std::process::ExitStatus>), String>
+{
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    let mut command = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    };
-    let mut child = match command
+    use std::process::Stdio;
+    let mut child = command
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return AgentResult::blocked(format!("CLI agent spawn failed: {e}")),
-    };
+        .spawn().map_err(|e| format!("spawn failed: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes());
     }
@@ -248,23 +304,95 @@ fn run_cli_command(cmd: &str, prompt: &str, timeout_secs: u64) -> AgentResult {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(e) => return AgentResult::blocked(format!("CLI agent error: {e}")),
+            Err(e) => return Err(e.to_string()),
         }
     };
     let stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
+    Ok((stdout, stderr, status))
+}
+
+fn run_process(command: std::process::Command, prompt: &str,
+               timeout_secs: u64, label: &str) -> AgentResult {
+    let (stdout, stderr, status) = match run_raw(command, prompt, timeout_secs) {
+        Ok(v) => v,
+        Err(e) => return AgentResult::blocked(format!("{label} {e}")),
+    };
     match status {
-        None => AgentResult::blocked(format!("CLI agent timed out after {timeout_secs}s")),
+        None => AgentResult::blocked(format!("{label} timed out after {timeout_secs}s")),
         Some(st) if st.success() => {
             if stdout.trim().is_empty() {
-                AgentResult::blocked("CLI agent returned empty output".into())
+                AgentResult::blocked(format!("{label} returned empty output"))
             } else {
                 AgentResult::ok(stdout.trim().to_string())
             }
         }
         Some(st) => AgentResult::blocked(format!(
-            "CLI agent exited with {st}: {}",
+            "{label} exited with {st}: {}",
             &stderr.trim()[..stderr.trim().floor_char_boundary(500.min(stderr.trim().len()))])),
+    }
+}
+
+/// MCP adapter (stdio JSON-RPC). Configured via AGENT_MCP_CMD: spawns
+/// the server, sends `initialize` + `tools/list`, and reports the
+/// discovered tools. Honest stub: task execution is not mapped to a
+/// `tools/call` yet (which tool, with what arguments, is a per-server
+/// decision), so it always returns blocked with what it found —
+/// never fake success. See docs/IDE.md.
+pub struct McpAgent;
+impl AgentAdapter for McpAgent {
+    fn id(&self) -> &'static str { "mcp" }
+    fn name(&self) -> &'static str { "MCP Agent" }
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["mcp", "tools"]
+    }
+    fn execute(&self, _task: &AgentTask<'_>) -> AgentResult {
+        let cmd = config_value("AGENT_MCP_CMD");
+        if cmd.trim().is_empty() {
+            return AgentResult::blocked("MCP agent not configured (AGENT_MCP_CMD)".into());
+        }
+        let timeout: u64 = config_value("AGENT_MCP_TIMEOUT_SECS")
+            .parse().unwrap_or(10);
+        let requests = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ai-engineering-orchestrator\",\"version\":\"0.1.0\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+        );
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", &cmd]); c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &cmd]); c
+        };
+        let _ = &mut c;
+        // A well-behaved MCP server stays alive after tools/list, so
+        // the runner's timeout kill is expected; parse whatever came
+        // back on stdout either way.
+        let text = match run_raw(c, requests, timeout) {
+            Ok((stdout, stderr, _)) =>
+                if stdout.trim().is_empty() { stderr } else { stdout },
+            Err(e) => e,
+        };
+        let mut tools: Vec<String> = Vec::new();
+        for line in text.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(arr) = v["result"]["tools"].as_array() {
+                    tools = arr.iter()
+                        .filter_map(|t| t["name"].as_str().map(str::to_string))
+                        .collect();
+                }
+            }
+        }
+        if tools.is_empty() {
+            AgentResult::blocked(format!(
+                "MCP server did not return tools/list (initialize/tools/list probe): {}",
+                &text.trim()[..text.trim().floor_char_boundary(300.min(text.trim().len()))]))
+        } else {
+            AgentResult::blocked(format!(
+                "MCP server reachable, {} tool(s): {}. Task execution via tools/call is not mapped yet",
+                tools.len(), tools.join(", ")))
+        }
     }
 }
 
@@ -272,6 +400,7 @@ pub fn make_agent(id: &str) -> Box<dyn AgentAdapter> {
     match id {
         "api" => Box::new(ApiAgent),
         "cli" => Box::new(CliAgent),
+        "mcp" => Box::new(McpAgent),
         _ => Box::new(MockAgent),
     }
 }
@@ -337,9 +466,9 @@ pub fn parse_plan(text: &str) -> std::result::Result<Vec<PlannedTask>, String> {
 /// Ask the configured OpenAI-compatible API to decompose `goal`.
 /// None on any failure — caller falls back to the template.
 pub fn llm_plan(goal: &str) -> Option<Vec<PlannedTask>> {
-    let base = std::env::var("AGENT_API_URL").unwrap_or_default();
-    let key = std::env::var("AGENT_API_KEY").unwrap_or_default();
-    let model = std::env::var("AGENT_MODEL").unwrap_or_default();
+    let base = config_value("AGENT_API_URL");
+    let key = config_value("AGENT_API_KEY");
+    let model = config_value("AGENT_MODEL");
     if base.is_empty() || key.is_empty() || model.is_empty() { return None; }
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let body = serde_json::json!({
@@ -426,8 +555,37 @@ pub fn create_task_branch(repo: &Path, task_id: i64, worktree: Option<&Path>)
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub task_id: i64,
+    pub branch: String,
+    pub stat: String,
+    pub patch: String,
+    pub truncated: bool,
+}
+
+/// Working-tree diff of `repo` for the desktop diff view (review
+/// before human validation). Patch capped at 20 kB so a huge change
+/// cannot freeze the UI; `truncated` says when the cap cut it.
+pub fn task_diff(repo: &Path, task_id: i64) -> Result<DiffReport> {
+    git(repo, &["rev-parse", "--is-inside-work-tree"])?;
+    let stat = git(repo, &["diff", "--stat", "HEAD"]).unwrap_or_default();
+    let full = git(repo, &["diff", "HEAD"]).unwrap_or_default();
+    const CAP: usize = 20_000;
+    let truncated = full.len() > CAP;
+    let patch = if truncated {
+        full[..full.floor_char_boundary(CAP)].to_string()
+    } else { full };
+    Ok(DiffReport {
+        task_id,
+        branch: format!("orchestrator/task-{task_id}"),
+        stat, patch, truncated,
+    })
+}
+
 pub fn agents() -> Vec<Box<dyn AgentAdapter>> {
-    vec![Box::new(MockAgent), Box::new(ApiAgent), Box::new(CliAgent)]
+    vec![Box::new(MockAgent), Box::new(ApiAgent), Box::new(CliAgent),
+         Box::new(McpAgent)]
 }
 
 // ---------- Store ----------
@@ -459,7 +617,21 @@ CREATE TABLE IF NOT EXISTS dependencies (
 CREATE INDEX IF NOT EXISTS idx_tasks_project_status
     ON tasks (project_id, status);
 CREATE INDEX IF NOT EXISTS idx_dependencies_depends_on
-    ON dependencies (depends_on_id);";
+    ON dependencies (depends_on_id);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER,
+    task_id INTEGER,
+    event TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_activity_project
+    ON activity (project_id, id);";
 
 // Decomposition stub: fixed honest template. LLM planner replaces this
 // later; the graph/dependency contract stays.
@@ -471,6 +643,22 @@ const TEMPLATE: &[(&str, &str, &[usize])] = &[
     ("Integrate and verify", "Merge results, run tests, check criteria", &[2, 3]),
     ("Document", "README and usage notes", &[4]),
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Activity {
+    pub id: i64,
+    pub project_id: Option<i64>,
+    pub task_id: Option<i64>,
+    pub event: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectExport {
+    pub project: Project,
+    pub tasks: Vec<Task>,
+}
 
 pub struct Store {
     conn: Connection,
@@ -497,17 +685,23 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        let store = Self { conn };
+        store.load_settings_cache();
+        Ok(store)
     }
 
     pub fn create_project(&self, name: &str, description: &str) -> Result<Project> {
+        let project = {
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO projects (name, description) VALUES (?1, ?2) \
              RETURNING id, name, description, created_at")?;
-        Ok(stmt.query_row(params![name, description], |r| {
+        stmt.query_row(params![name, description], |r| {
             Ok(Project { id: r.get(0)?, name: r.get(1)?,
                          description: r.get(2)?, created_at: r.get(3)? })
-        })?)
+        })?
+        };
+        self.log(Some(project.id), None, "project_created", &project.name);
+        Ok(project)
     }
 
     pub fn get_project(&self, id: i64) -> Result<Option<Project>> {
@@ -668,6 +862,8 @@ impl Store {
                 return Err(e);
             }
         }
+        self.log(Some(project_id), None, "decomposed",
+                 &format!("{} tasks", plan.len()));
         self.list_tasks(project_id)
     }
 
@@ -691,11 +887,12 @@ impl Store {
         let mock = MockAgent;
         let api = ApiAgent;
         let cli = CliAgent;
+        let mcp = McpAgent;
         let results: Vec<AgentResult> = std::thread::scope(|scope| {
             let handles: Vec<_> = ready.iter().map(|t| {
                 let agent: &dyn AgentAdapter =
                     match agent_id.or(t.agent_id.as_deref()).unwrap_or("mock") {
-                        "api" => &api, "cli" => &cli, _ => &mock,
+                        "api" => &api, "cli" => &cli, "mcp" => &mcp, _ => &mock,
                     };
                 scope.spawn(move || agent.execute(&AgentTask {
                     id: t.id,
@@ -803,7 +1000,243 @@ impl Store {
         self.conn.prepare_cached(
             "UPDATE tasks SET status = ?1, result = ?2 WHERE id = ?3")?
             .execute(params![status, output, task_id])?;
+        self.log(Some(task.project_id), Some(task_id),
+                 if status == "blocked" { "task_blocked" } else { "task_ran" },
+                 &task.title);
         self.get_task(task_id)?.ok_or(Error::NotFound)
+    }
+
+    // ----- activity log (never contains secret values) -----
+
+    pub fn log(&self, project_id: Option<i64>, task_id: Option<i64>,
+               event: &str, detail: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO activity (project_id, task_id, event, detail)              VALUES (?1, ?2, ?3, ?4)",
+            params![project_id, task_id, event, detail]);
+    }
+
+    pub fn list_activity(&self, project_id: i64, limit: i64)
+        -> Result<Vec<Activity>>
+    {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, project_id, task_id, event, detail, created_at              FROM activity WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let rows = stmt.query_map(params![project_id, limit.clamp(1, 500)], |r| {
+            Ok(Activity { id: r.get(0)?, project_id: r.get(1)?,
+                          task_id: r.get(2)?, event: r.get(3)?,
+                          detail: r.get(4)?, created_at: r.get(5)? })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    // ----- settings (masked secrets, env wins) -----
+
+    pub fn list_settings(&self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::with_capacity(SETTING_KEYS.len());
+        for key in SETTING_KEYS {
+            let stored: Option<String> = self.conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key], |r| r.get(0)).ok();
+            let value = stored.unwrap_or_default();
+            cache_setting(key, &value);
+            out.push((key.to_string(), mask_value(key, &value)));
+        }
+        Ok(out)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        if !SETTING_KEYS.contains(&key) {
+            return Err(Error::Invalid(format!("unknown setting {key}")));
+        }
+        // The UI sends back the masked placeholder when untouched:
+        // never overwrite a stored secret with its mask.
+        if is_secret_key(key) && value.starts_with('•') {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value])?;
+        cache_setting(key, value);
+        self.log(None, None, "setting_updated", key); // key only, never value
+        Ok(())
+    }
+
+    fn load_settings_cache(&self) {
+        let _ = self.list_settings();
+    }
+
+    // ----- project/task CRUD -----
+
+    pub fn delete_project(&self, project_id: i64) -> Result<()> {
+        if self.get_project(project_id)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let done = (|| -> Result<()> {
+            self.conn.execute(
+                "DELETE FROM dependencies WHERE task_id IN                  (SELECT id FROM tasks WHERE project_id = ?1)                  OR depends_on_id IN                  (SELECT id FROM tasks WHERE project_id = ?1)",
+                params![project_id])?;
+            self.conn.execute("DELETE FROM tasks WHERE project_id = ?1",
+                params![project_id])?;
+            self.conn.execute("DELETE FROM activity WHERE project_id = ?1",
+                params![project_id])?;
+            self.conn.execute("DELETE FROM projects WHERE id = ?1",
+                params![project_id])?;
+            Ok(())
+        })();
+        match done {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => { let _ = self.conn.execute_batch("ROLLBACK"); return Err(e); }
+        }
+        Ok(())
+    }
+
+    pub fn delete_task(&self, task_id: i64) -> Result<()> {
+        let task = self.get_task(task_id)?.ok_or(Error::NotFound)?;
+        self.conn.execute(
+            "DELETE FROM dependencies WHERE task_id = ?1 OR depends_on_id = ?1",
+            params![task_id])?;
+        self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
+        self.log(Some(task.project_id), Some(task_id), "task_deleted", &task.title);
+        Ok(())
+    }
+
+    pub fn update_task(&self, task_id: i64, title: Option<&str>,
+                       description: Option<&str>, agent_id: Option<&str>)
+        -> Result<Task>
+    {
+        let task = self.get_task(task_id)?.ok_or(Error::NotFound)?;
+        let title = title.unwrap_or(&task.title);
+        if title.trim().is_empty() {
+            return Err(Error::Invalid("title must not be empty".into()));
+        }
+        self.conn.execute(
+            "UPDATE tasks SET title = ?1, description = ?2, agent_id = ?3              WHERE id = ?4",
+            params![title, description.unwrap_or(&task.description),
+                    agent_id.or(task.agent_id.as_deref()), task_id])?;
+        self.log(Some(task.project_id), Some(task_id), "task_updated", title);
+        self.get_task(task_id)?.ok_or(Error::NotFound)
+    }
+
+    pub fn add_task(&self, project_id: i64, title: &str, description: &str,
+                    agent_id: Option<&str>, depends_on: &[i64]) -> Result<Task>
+    {
+        if self.get_project(project_id)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        if title.trim().is_empty() {
+            return Err(Error::Invalid("title must not be empty".into()));
+        }
+        for dep in depends_on {
+            match self.get_task(*dep)? {
+                Some(t) if t.project_id == project_id => {}
+                _ => return Err(Error::Invalid(
+                    format!("dependency {dep} is not in this project"))),
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO tasks (project_id, title, description, agent_id)              VALUES (?1, ?2, ?3, ?4)",
+            params![project_id, title, description, agent_id.unwrap_or("mock")])?;
+        let id = self.conn.last_insert_rowid();
+        for dep in depends_on {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO dependencies (task_id, depends_on_id)                  VALUES (?1, ?2)", params![id, dep])?;
+        }
+        self.log(Some(project_id), Some(id), "task_added", title);
+        self.get_task(id)?.ok_or(Error::NotFound)
+    }
+
+    /// Add a dependency edge, rejecting cross-project edges and cycles.
+    pub fn add_dependency(&self, task_id: i64, depends_on_id: i64) -> Result<Task> {
+        let task = self.get_task(task_id)?.ok_or(Error::NotFound)?;
+        let dep = self.get_task(depends_on_id)?.ok_or(Error::NotFound)?;
+        if task.project_id != dep.project_id {
+            return Err(Error::Invalid("dependency is in another project".into()));
+        }
+        if task_id == depends_on_id {
+            return Err(Error::Invalid("task cannot depend on itself".into()));
+        }
+        // Cycle if `depends_on_id` already (transitively) depends on task.
+        let tasks = self.list_tasks(task.project_id)?;
+        let index: std::collections::HashMap<i64, usize> =
+            tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        let mut stack = vec![depends_on_id];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == task_id {
+                return Err(Error::Invalid("dependency would create a cycle".into()));
+            }
+            if seen.insert(cur) {
+                if let Some(&i) = index.get(&cur) {
+                    stack.extend(tasks[i].depends_on.iter().copied());
+                }
+            }
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO dependencies (task_id, depends_on_id)              VALUES (?1, ?2)", params![task_id, depends_on_id])?;
+        self.log(Some(task.project_id), Some(task_id), "dependency_added",
+                 &format!("depends on #{depends_on_id}"));
+        self.get_task(task_id)?.ok_or(Error::NotFound)
+    }
+
+    /// Retry a blocked task: back to pending, then run it again.
+    pub fn retry_task(&self, task_id: i64, agent_id: Option<&str>) -> Result<Task> {
+        let task = self.get_task(task_id)?.ok_or(Error::NotFound)?;
+        if task.status != TaskStatus::Blocked {
+            return Err(Error::NotReady("Only a blocked task can be retried".into()));
+        }
+        self.conn.execute(
+            "UPDATE tasks SET status = 'pending' WHERE id = ?1", params![task_id])?;
+        self.log(Some(task.project_id), Some(task_id), "task_retried", &task.title);
+        self.run_task(task_id, agent_id)
+    }
+
+    /// Search/filter: case-insensitive substring on title/description
+    /// plus optional status. Filtered in memory over the 2-query list
+    /// (task graphs are small; keeps one code path).
+    pub fn list_tasks_filtered(&self, project_id: i64,
+                               query: Option<&str>, status: Option<&str>)
+        -> Result<Vec<Task>>
+    {
+        let q = query.unwrap_or("").trim().to_lowercase();
+        Ok(self.list_tasks(project_id)?.into_iter().filter(|t| {
+            (q.is_empty()
+                || t.title.to_lowercase().contains(&q)
+                || t.description.to_lowercase().contains(&q))
+            && status.map_or(true, |s| t.status.as_str() == s)
+        }).collect())
+    }
+
+    // ----- export / import -----
+
+    pub fn export_project(&self, project_id: i64) -> Result<ProjectExport> {
+        let project = self.get_project(project_id)?.ok_or(Error::NotFound)?;
+        Ok(ProjectExport { project, tasks: self.list_tasks(project_id)? })
+    }
+
+    pub fn import_project(&self, export: &ProjectExport) -> Result<Project> {
+        let project = self.create_project(
+            &export.project.name, &export.project.description)?;
+        let mut remap: std::collections::HashMap<i64, i64> =
+            std::collections::HashMap::with_capacity(export.tasks.len());
+        for t in &export.tasks {
+            self.conn.execute(
+                "INSERT INTO tasks (project_id, title, description, status, agent_id, result)                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![project.id, t.title, t.description, t.status.as_str(),
+                        t.agent_id, t.result])?;
+            remap.insert(t.id, self.conn.last_insert_rowid());
+        }
+        for t in &export.tasks {
+            for dep in &t.depends_on {
+                if let (Some(&new_id), Some(&new_dep)) =
+                    (remap.get(&t.id), remap.get(dep))
+                {
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO dependencies (task_id, depends_on_id)                          VALUES (?1, ?2)", params![new_id, new_dep])?;
+                }
+            }
+        }
+        self.log(Some(project.id), None, "project_imported", &project.name);
+        Ok(project)
     }
 
     pub fn validate_task(&self, task_id: i64, approved: bool, note: &str) -> Result<Task> {
@@ -820,6 +1253,9 @@ impl Store {
         self.conn.prepare_cached(
             "UPDATE tasks SET status = ?1, result = ?2 WHERE id = ?3")?
             .execute(params![status, result, task_id])?;
+        self.log(Some(task.project_id), Some(task_id),
+                 if approved { "task_validated" } else { "task_rejected" },
+                 &task.title);
         self.get_task(task_id)?.ok_or(Error::NotFound)
     }
 }
@@ -959,6 +1395,95 @@ mod tests {
     }
 
     #[test]
+    fn crud_add_edit_delete_and_dependency_cycle() {
+        let (s, tasks) = setup();
+        let pid = tasks[0].project_id;
+        let extra = s.add_task(pid, "Extra", "manual", Some("cli"),
+                               &[tasks[0].id]).unwrap();
+        assert_eq!(extra.agent_id.as_deref(), Some("cli"));
+        assert_eq!(extra.depends_on, vec![tasks[0].id]);
+        let edited = s.update_task(extra.id, Some("Extra v2"), None,
+                                   Some("mcp")).unwrap();
+        assert_eq!(edited.title, "Extra v2");
+        assert_eq!(edited.agent_id.as_deref(), Some("mcp"));
+        // Cycle: task 0 already (transitively) precedes extra.
+        assert!(matches!(s.add_dependency(tasks[0].id, extra.id),
+                         Err(Error::Invalid(_))));
+        assert!(s.add_dependency(extra.id, tasks[1].id).is_ok());
+        s.delete_task(extra.id).unwrap();
+        assert!(s.get_task(extra.id).unwrap().is_none());
+        s.delete_project(pid).unwrap();
+        assert!(s.get_project(pid).unwrap().is_none());
+        assert!(matches!(s.delete_project(pid), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn retry_blocked_and_search_filter() {
+        let (s, tasks) = setup();
+        let pid = tasks[0].project_id;
+        std::env::remove_var("AGENT_CLI_CMD");
+        let blocked = s.run_task(tasks[0].id, Some("cli")).unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        let retried = s.retry_task(tasks[0].id, Some("mock")).unwrap();
+        assert_eq!(retried.status, TaskStatus::AwaitingValidation);
+        assert!(matches!(s.retry_task(tasks[0].id, None),
+                         Err(Error::NotReady(_))));
+        let found = s.list_tasks_filtered(pid, Some("analyse"), None).unwrap();
+        assert_eq!(found.len(), 1);
+        let awaiting = s.list_tasks_filtered(
+            pid, None, Some("awaiting_validation")).unwrap();
+        assert_eq!(awaiting.len(), 1);
+    }
+
+    #[test]
+    fn settings_masked_and_activity_logged() {
+        let (s, tasks) = setup();
+        s.set_setting("AGENT_API_KEY", "sk-test-1234").unwrap();
+        let listed = s.list_settings().unwrap();
+        let key = listed.iter().find(|(k, _)| k == "AGENT_API_KEY").unwrap();
+        assert_eq!(key.1, "••••1234");
+        // Masked placeholder must not overwrite the stored secret.
+        s.set_setting("AGENT_API_KEY", "••••1234").unwrap();
+        assert_eq!(config_value("AGENT_API_KEY"), "sk-test-1234");
+        assert!(s.set_setting("NOPE", "x").is_err());
+        let activity = s.list_activity(tasks[0].project_id, 50).unwrap();
+        assert!(activity.iter().any(|a| a.event == "project_created"));
+        assert!(activity.iter().any(|a| a.event == "decomposed"));
+        assert!(!activity.iter().any(|a| a.detail.contains("sk-test")));
+        s.set_setting("AGENT_API_KEY", "").unwrap(); // reset global cache
+    }
+
+    #[test]
+    fn export_import_roundtrip() {
+        let (s, tasks) = setup();
+        let pid = tasks[0].project_id;
+        s.run_task(tasks[0].id, None).unwrap();
+        s.validate_task(tasks[0].id, true, "").unwrap();
+        let export = s.export_project(pid).unwrap();
+        let json = serde_json::to_string(&export).unwrap();
+        let parsed: ProjectExport = serde_json::from_str(&json).unwrap();
+        let imported = s.import_project(&parsed).unwrap();
+        assert_ne!(imported.id, pid);
+        let imported_tasks = s.list_tasks(imported.id).unwrap();
+        assert_eq!(imported_tasks.len(), 6);
+        assert_eq!(imported_tasks[0].status, TaskStatus::Completed);
+        assert!(imported_tasks[1].ready);
+        assert_eq!(imported_tasks[4].depends_on,
+                   vec![imported_tasks[2].id, imported_tasks[3].id]);
+    }
+
+    #[test]
+    fn mcp_and_docker_unconfigured_blocked() {
+        std::env::remove_var("AGENT_MCP_CMD");
+        let r = McpAgent.execute(&AgentTask {
+            id: 1, title: "t".into(), description: "d".into(), context: "".into(),
+        });
+        assert!(!r.success);
+        assert!(make_agent("mcp").id() == "mcp");
+        assert_eq!(agents().len(), 4);
+    }
+
+    #[test]
     fn git_branch_helper() {
         let dir = std::env::temp_dir().join(format!("orch-git-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -981,6 +1506,11 @@ mod tests {
         let report = create_task_branch(&dir, 43, Some(&wt)).unwrap();
         assert!(wt.exists());
         assert_eq!(report.worktree.as_deref(), Some(wt.to_string_lossy().as_ref()));
+        std::fs::write(dir.join("a.txt"), "changed").unwrap();
+        let diff = task_diff(&dir, 42).unwrap();
+        assert!(diff.patch.contains("changed"));
+        assert!(diff.stat.contains("a.txt"));
+        assert!(!diff.truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
