@@ -2,7 +2,8 @@
 //! for the Tauri desktop app. Installed via npx / curl / cargo.
 
 use clap::{Parser, Subcommand};
-use orchestrator_core::{create_task_branch, Store, Task, TaskStatus};
+use orchestrator_core::{create_task_branch, task_diff, ProjectExport,
+    Store, Task, TaskStatus};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -53,6 +54,47 @@ enum Command {
         repo: PathBuf,
         #[arg(long)]
         worktree: Option<PathBuf>,
+    },
+    /// List existing projects
+    Projects,
+    /// Delete a project and its tasks
+    DeleteProject { project_id: i64 },
+    /// Delete one task
+    DeleteTask { task_id: i64 },
+    /// Add a manual task (optionally depending on other tasks)
+    AddTask {
+        project_id: i64,
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long = "depends-on")]
+        depends_on: Vec<i64>,
+    },
+    /// Retry a blocked task
+    Retry {
+        task_id: i64,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Activity log of a project
+    Activity { project_id: i64 },
+    /// Export a project as JSON (stdout or --out file)
+    Export {
+        project_id: i64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Import a project JSON export
+    Import { file: PathBuf },
+    /// Show settings (secrets masked) or set one: settings KEY=value
+    Settings { pair: Option<String> },
+    /// Git diff (stat + patch) for review before validation
+    Diff {
+        task_id: i64,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
     },
     /// Human validation gate: approve (green) or reject a task
     Validate {
@@ -132,6 +174,73 @@ async fn main() {
             println!("branch: {}", report.branch);
             if let Some(wt) = report.worktree { println!("worktree: {wt}"); }
             if !report.diff_stat.is_empty() { println!("diff stat:\n{}", report.diff_stat); }
+            Ok(())
+        })(),
+        Command::Projects => (|| -> Result<(), Box<dyn std::error::Error>> {
+            for p in store.list_projects()? {
+                println!("#{} {} — {}", p.id, p.name, p.description);
+            }
+            Ok(())
+        })(),
+        Command::DeleteProject { project_id } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            store.delete_project(project_id)?;
+            println!("project #{project_id} deleted");
+            Ok(())
+        })(),
+        Command::DeleteTask { task_id } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            store.delete_task(task_id)?;
+            println!("task #{task_id} deleted");
+            Ok(())
+        })(),
+        Command::AddTask { project_id, title, description, agent, depends_on } =>
+            (|| -> Result<(), Box<dyn std::error::Error>> {
+                print_tasks(&[store.add_task(project_id, &title, &description,
+                    agent.as_deref(), &depends_on)?]);
+                Ok(())
+            })(),
+        Command::Retry { task_id, agent } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            print_tasks(&[store.retry_task(task_id, agent.as_deref())?]);
+            Ok(())
+        })(),
+        Command::Activity { project_id } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            for a in store.list_activity(project_id, 100)? {
+                println!("{} {} {}", a.created_at, a.event, a.detail);
+            }
+            Ok(())
+        })(),
+        Command::Export { project_id, out } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            let json = serde_json::to_string_pretty(&store.export_project(project_id)?)?;
+            match out {
+                Some(path) => { std::fs::write(&path, json)?;
+                    println!("exported to {}", path.display()); }
+                None => println!("{json}"),
+            }
+            Ok(())
+        })(),
+        Command::Import { file } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            let export: ProjectExport =
+                serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let p = store.import_project(&export)?;
+            println!("imported as project #{} — {}", p.id, p.name);
+            Ok(())
+        })(),
+        Command::Settings { pair } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            if let Some(pair) = pair {
+                let (k, v) = pair.split_once('=')
+                    .ok_or("expected KEY=value")?;
+                store.set_setting(k, v)?;
+                println!("{k} updated");
+            }
+            for (k, v) in store.list_settings()? {
+                println!("{k}={v}");
+            }
+            Ok(())
+        })(),
+        Command::Diff { task_id, repo } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            let d = task_diff(&repo, task_id)?;
+            if !d.stat.is_empty() { println!("{}\n", d.stat); }
+            println!("{}", d.patch);
+            if d.truncated { println!("[patch truncated]"); }
             Ok(())
         })(),
         Command::Validate { task_id, reject, note } => (|| -> Result<(), Box<dyn std::error::Error>> {
