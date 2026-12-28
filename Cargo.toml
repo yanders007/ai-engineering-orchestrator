@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/orchestrator-core", "crates/orchestrator-server", "crates/orchestrator-cli"]
+exclude = ["frontend/src-tauri"]
 # frontend/src-tauri is a separate Tauri crate, built by tauri-action in release.yml
 
 [workspace.package]
