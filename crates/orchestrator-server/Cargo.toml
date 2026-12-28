@@ -1,0 +1,13 @@
+[package]
+name = "orchestrator-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orchestrator-core = { path = "../orchestrator-core" }
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
