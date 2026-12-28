@@ -9,7 +9,7 @@ shell inside the desktop window.
 
 Architecture: [docs/DESKTOP.md](docs/DESKTOP.md) ·
 priorities: [docs/ROADMAP.md](docs/ROADMAP.md) ·
-spec: [docs/SPEC.md](docs/SPEC.md) if present.
+IDE/MCP connectors: [docs/IDE.md](docs/IDE.md).
 
 ## Install (one command)
 
@@ -55,13 +55,20 @@ orchestrator run-ready 1           # all ready tasks, concurrently
 orchestrator stats 1               # counts, depth, critical path, blocked
 orchestrator git-branch 1 --repo . # branch orchestrator/task-1 (+ --worktree <path>)
 orchestrator validate 1            # human gate: only this turns a task green
+orchestrator projects              # list / reopen existing projects
+orchestrator add-task 1 "Ship it" --depends-on 3 --agent cli
+orchestrator retry 2               # retry a blocked task
+orchestrator diff 2 --repo .       # review changes before validating
+orchestrator activity 1            # audit log
+orchestrator export 1 --out p.json # portable project JSON (+ import)
+orchestrator settings              # masked settings (KEY=value to set)
 orchestrator serve                 # local API sidecar on 127.0.0.1:8000
 ```
 
 ## Develop
 
 ```bash
-cargo test --workspace             # 11 core tests: graph, readiness, gate, DB
+cargo test --workspace             # 16 core tests: graph, gate, CRUD, settings, export
 
 # Performance: fat-LTO/strip/panic=abort release profile, WAL SQLite
 # with indexes + cached statements, 2-query task listing (no N+1),
@@ -95,7 +102,19 @@ CLI for Linux/Windows/macOS and the Tauri bundles on `v*` tags.
 Project intelligence: `GET /projects/{id}/stats` (counts by status,
 ready, depth, critical path, blocked tasks), shown in the desktop
 stats bar. Git isolation: `orchestrator git-branch <task>` creates
-branch `orchestrator/task-<id>`, optionally as a linked worktree.
+branch `orchestrator/task-<id>`, optionally as a linked worktree;
+the desktop diff panel (`GET /tasks/{id}/diff?repo=`, stat + capped
+patch) reviews changes before validation.
+
+Desktop completeness: project list/reopen, onboarding, search/filter,
+per-task agent selection (mock/API/CLI/MCP), edit/add/delete tasks and
+dependencies, retry blocked, activity feed, settings page (agent
+config in local SQLite, secrets masked, env overrides), export/import
+project JSON, keyboard shortcuts (`n` goal, `/` search, `r` run ready,
+`v` validate, `?` help). MCP adapter probes stdio servers
+(`initialize` + `tools/list`) and stays honestly blocked until
+`tools/call` mapping exists; CLI agent can run inside Docker via
+`AGENT_DOCKER_IMAGE`. See [docs/IDE.md](docs/IDE.md).
 
 Agent adapters implement one Rust trait
 (`crates/orchestrator-core/src/lib.rs`, `AgentAdapter`) so providers
