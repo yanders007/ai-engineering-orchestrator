@@ -15,7 +15,7 @@ IDE/MCP connectors: [docs/IDE.md](docs/IDE.md).
 
 ```bash
 npx aeo-orchestrator --help   # npm, downloads the Rust binary
-npm install -g ai-engineering-orchestrator
+npm install -g aeo-orchestrator
 ```
 
 Linux / macOS:
