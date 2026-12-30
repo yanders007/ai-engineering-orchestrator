@@ -1,5 +1,5 @@
 {
-  "name": "ai-engineering-orchestrator",
+  "name": "aeo-orchestrator",
   "version": "0.1.0",
   "description": "AI Engineering Orchestrator — multi-agent task graph, human validation. Rust binary, installed via npx like OpenCode.",
   "bin": { "orchestrator": "bin/orchestrator.js" },

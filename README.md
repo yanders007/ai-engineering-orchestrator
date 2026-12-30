@@ -14,7 +14,7 @@ IDE/MCP connectors: [docs/IDE.md](docs/IDE.md).
 ## Install (one command)
 
 ```bash
-npx ai-engineering-orchestrator --help   # npm, downloads the Rust binary
+npx aeo-orchestrator --help   # npm, downloads the Rust binary
 npm install -g ai-engineering-orchestrator
 ```
 

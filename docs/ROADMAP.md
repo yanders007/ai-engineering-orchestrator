@@ -3,7 +3,7 @@
 **Rust-first desktop + CLI** (user decisions, 2026-12-28): a real
 installable desktop application like OpenCode — not a website, whole
 software in Rust for performance, installed by one command
-(`npx ai-engineering-orchestrator`, curl/irm installers downloading
+(`npx aeo-orchestrator`, curl/irm installers downloading
 release binaries). Compilation happens in GitHub Actions (release
 matrix), not on the user's PC. Core value = managing collective agent
 work (graph, dependencies, human validation), not aggregating models.
